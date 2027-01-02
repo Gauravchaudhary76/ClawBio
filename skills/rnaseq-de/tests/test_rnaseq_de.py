@@ -139,7 +139,52 @@ def test_result_json_contains_summary(tmp_path):
 
 def test_pydeseq2_reports_lfc_shrinkage(tmp_path):
     pytest.importorskip("pydeseq2")
+    cts, meta = _make_nb_dataset()
+    counts_path = tmp_path / "counts.csv"
+    meta_path = tmp_path / "metadata.csv"
+    cts.to_csv(counts_path)
+    meta.to_csv(meta_path)
     out_dir = tmp_path / "rnaseq_pydeseq2"
+    run_analysis(
+        counts_path=counts_path,
+        metadata_path=meta_path,
+        formula="~ condition",
+        contrast="condition,treated,control",
+        output_dir=out_dir,
+        backend="pydeseq2",
+    )
+    result_data = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert result_data["summary"]["backend_used"] == "pydeseq2"
+    assert result_data["summary"]["lfc_shrinkage_applied"] is True
+    assert result_data["summary"]["lfc_shrinkage_coeff"] == "condition[T.treated]"
+
+
+def test_pydeseq2_refuses_shrinkage_when_shrunk_flips_sign(monkeypatch):
+    pytest.importorskip("pydeseq2")
+    from pydeseq2.ds import DeseqStats
+
+    cts, meta = _make_nb_dataset()
+
+    def _flip_shrink(self, coeff=None, **_kwargs):
+        self.results_df["log2FoldChange"] = -self.results_df["log2FoldChange"]
+
+    monkeypatch.setattr(DeseqStats, "lfc_shrink", _flip_shrink)
+    with pytest.warns(UserWarning, match="disagreed in sign"):
+        res, shrinkage = _try_de_pydeseq2(cts, meta, ["condition"], "condition", "treated", "control")
+
+    assert shrinkage["lfc_shrinkage_applied"] is False
+    assert shrinkage["lfc_shrinkage_coeff"] == ""
+    assert "disagreed in sign" in shrinkage["lfc_shrinkage_note"]
+    assert "unshrunk Wald MLE" in shrinkage["lfc_shrinkage_note"]
+    by_gene = res.set_index("gene")["log2FoldChange"]
+    # Known simulated signals are retained from Wald MLE rather than flipped
+    assert by_gene.loc["ENSG000004"] > 1.0
+    assert by_gene.loc["ENSG000237"] < -1.0
+
+
+def test_demo_null_genes_keep_mle_sign_and_shrinkage_note(tmp_path):
+    pytest.importorskip("pydeseq2")
+    out_dir = tmp_path / "rnaseq_demo_guard"
     run_analysis(
         counts_path=DEMO_COUNTS,
         metadata_path=DEMO_META,
@@ -148,10 +193,20 @@ def test_pydeseq2_reports_lfc_shrinkage(tmp_path):
         output_dir=out_dir,
         backend="pydeseq2",
     )
+    de_df = pd.read_csv(out_dir / "tables" / "de_results.csv").set_index("gene")
+    norm_df = pd.read_csv(out_dir / "tables" / "normalized_counts.csv", index_col=0)
+    ctrl_mean = norm_df[["ctrl_1", "ctrl_2", "ctrl_3"]].mean(axis=1)
+    trt_mean = norm_df[["trt_1", "trt_2", "trt_3"]].mean(axis=1)
+    for gene in ("GeneC", "GeneI"):
+        lfc = float(de_df.loc[gene, "log2FoldChange"])
+        norm_diff = float(trt_mean.loc[gene] - ctrl_mean.loc[gene])
+        assert abs(lfc) < 0.2
+        assert lfc * norm_diff > 0
+
     result_data = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
-    assert result_data["summary"]["backend_used"] == "pydeseq2"
-    assert result_data["summary"]["lfc_shrinkage_applied"] is True
-    assert result_data["summary"]["lfc_shrinkage_coeff"].startswith("condition[")
+    assert result_data["summary"]["lfc_shrinkage_applied"] is False
+    assert "disagreed in sign" in result_data["summary"]["lfc_shrinkage_note"]
+    assert "unshrunk Wald MLE" in result_data["summary"]["lfc_shrinkage_note"]
 
 
 def test_load_counts_accepts_nfcore_gene_name_column(tmp_path):
@@ -469,8 +524,8 @@ def test_demo_output_matches_snapshot(tmp_path):
 **Formula**: `~ batch + condition`
 **Contrast**: `condition,treated,control`
 **Backend used**: `pydeseq2`
-**LFC shrinkage**: `applied`
-**LFC shrinkage coefficient**: `condition[T.treated]`
+**LFC shrinkage**: `not applied`
+**LFC shrinkage note**: LFC shrinkage with 'condition[T.treated]' produced non-finite values or disagreed in sign with the unshrunk Wald MLE; refusing LFC shrinkage and publishing the unshrunk Wald MLE for the requested contrast.
 
 
 ## Pre-DE QC + PCA
@@ -488,16 +543,16 @@ def test_demo_output_matches_snapshot(tmp_path):
 
 | Gene | log2FoldChange | padj |
 |---|---:|---:|
-| GeneA | 3.289 | 3.325e-82 |
-| GeneB | -2.485 | 4.272e-78 |
-| GeneE | 2.561 | 1.083e-17 |
-| GeneJ | 2.286 | 1.464e-15 |
-| GeneF | -0.059 | 9.931e-02 |
-| GeneH | -0.050 | 3.827e-01 |
-| GeneC | 1.474 | 6.823e-01 |
-| GeneI | 1.506 | 9.502e-01 |
-| GeneG | 0.144 | 9.635e-01 |
-| GeneD | -0.077 | 9.635e-01 |
+| GeneA | 2.531 | 3.325e-82 |
+| GeneB | -2.704 | 4.272e-78 |
+| GeneE | 1.580 | 1.083e-17 |
+| GeneJ | 1.778 | 1.464e-15 |
+| GeneF | -0.171 | 9.931e-02 |
+| GeneH | -0.087 | 3.827e-01 |
+| GeneC | -0.093 | 6.823e-01 |
+| GeneI | -0.061 | 9.502e-01 |
+| GeneG | 0.016 | 9.635e-01 |
+| GeneD | 0.012 | 9.635e-01 |
 
 ## Reproducibility
 
@@ -522,9 +577,9 @@ ClawBio is a research and educational tool. It is not a medical device and does 
     "formula": "~ batch + condition",
     "contrast": "condition,treated,control",
     "backend_used": "pydeseq2",
-    "lfc_shrinkage_applied": true,
-    "lfc_shrinkage_coeff": "condition[T.treated]",
-    "lfc_shrinkage_note": ""
+    "lfc_shrinkage_applied": false,
+    "lfc_shrinkage_coeff": "",
+    "lfc_shrinkage_note": "LFC shrinkage with 'condition[T.treated]' produced non-finite values or disagreed in sign with the unshrunk Wald MLE; refusing LFC shrinkage and publishing the unshrunk Wald MLE for the requested contrast."
   },
   "data": {
     "input": {
@@ -546,16 +601,16 @@ ClawBio is a research and educational tool. It is not a medical device and does 
 }\
 """, 'tables/de_results.csv': """\
 gene,baseMean,log2FoldChange,pvalue,padj
-GeneA,175.846,3.28898,3.32452e-83,3.32452e-82
-GeneB,149.18,-2.48537,8.54478e-79,4.27239e-78
-GeneE,64.2243,2.56054,3.24962e-18,1.08321e-17
-GeneJ,45.5838,2.28551,5.85492e-16,1.46373e-15
-GeneF,207.807,-0.0591543,0.0496563,0.0993126
-GeneH,304.217,-0.0498888,0.229615,0.382691
-GeneC,91.3028,1.47358,0.477632,0.682332
-GeneI,40.1845,1.50567,0.760127,0.950159
-GeneG,12.3718,0.14427,0.96354,0.96354
-GeneD,134.69,-0.0767775,0.911639,0.96354
+GeneA,175.846,2.53104,3.32452e-83,3.32452e-82
+GeneB,149.18,-2.70435,8.54478e-79,4.27239e-78
+GeneE,64.2243,1.57997,3.24962e-18,1.08321e-17
+GeneJ,45.5838,1.77751,5.85492e-16,1.46373e-15
+GeneF,207.807,-0.171361,0.0496563,0.0993126
+GeneH,304.217,-0.0866273,0.229615,0.382691
+GeneC,91.3028,-0.0934474,0.477632,0.682332
+GeneI,40.1845,-0.0605585,0.760127,0.950159
+GeneG,12.3718,0.0163084,0.96354,0.96354
+GeneD,134.69,0.0120195,0.911639,0.96354
 """, 'tables/normalized_counts.csv': """\
 gene,ctrl_1,ctrl_2,ctrl_3,trt_1,trt_2,trt_3
 GeneA,10.6559,10.7262,10.7011,12.3743,12.3331,12.3969

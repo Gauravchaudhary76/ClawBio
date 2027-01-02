@@ -276,6 +276,9 @@ def _try_de_pydeseq2(
 
     cts = counts.T.round().astype(int)
 
+    # Spawning a multi-process loky pool for <=512 genes adds heavy process
+    # startup overhead and fails intermittently on Windows handles; run single-core.
+    n_cpus_kwargs = {"n_cpus": 1} if cts.shape[1] <= 512 else {}
     design = "~ " + " + ".join(formula_terms)
     try:
         dds = DeseqDataSet(
@@ -283,18 +286,30 @@ def _try_de_pydeseq2(
             metadata=md,
             design=design,
             refit_cooks=True,
+            **n_cpus_kwargs,
         )
     except TypeError:
-        dds = DeseqDataSet(
-            counts=cts,
-            metadata=md,
-            design_factors=formula_terms,
-            refit_cooks=True,
-        )
+        try:
+            dds = DeseqDataSet(
+                counts=cts,
+                metadata=md,
+                design=design,
+                refit_cooks=True,
+            )
+        except TypeError:
+            dds = DeseqDataSet(
+                counts=cts,
+                metadata=md,
+                design_factors=formula_terms,
+                refit_cooks=True,
+            )
 
     try:
         dds.deseq2()
-        stats = DeseqStats(dds, contrast=[factor, numerator, denominator])
+        try:
+            stats = DeseqStats(dds, contrast=[factor, numerator, denominator], **n_cpus_kwargs)
+        except TypeError:
+            stats = DeseqStats(dds, contrast=[factor, numerator, denominator])
         stats.summary()
     except Exception as exc:
         # Some pydeseq2 releases crash inside their own machinery on valid
@@ -337,11 +352,24 @@ def _try_de_pydeseq2(
         )
         warnings.warn(shrinkage["lfc_shrinkage_note"], stacklevel=2)
     else:
+        unshrunk_df = stats.results_df.copy()
+        mle_lfc = np.asarray(unshrunk_df["log2FoldChange"], dtype=float)
         try:
             stats.lfc_shrink(coeff=coeff)
-            shrinkage["lfc_shrinkage_applied"] = True
-            shrinkage["lfc_shrinkage_coeff"] = coeff
+            shrunk_lfc = np.asarray(stats.results_df["log2FoldChange"], dtype=float)
+            if not _shrinkage_is_consistent_with_mle(mle_lfc, shrunk_lfc):
+                stats.results_df = unshrunk_df
+                shrinkage["lfc_shrinkage_note"] = (
+                    f"LFC shrinkage with '{coeff}' produced non-finite values or disagreed in sign "
+                    "with the unshrunk Wald MLE; refusing LFC shrinkage and publishing the "
+                    "unshrunk Wald MLE for the requested contrast."
+                )
+                warnings.warn(shrinkage["lfc_shrinkage_note"], stacklevel=2)
+            else:
+                shrinkage["lfc_shrinkage_applied"] = True
+                shrinkage["lfc_shrinkage_coeff"] = coeff
         except Exception as exc:
+            stats.results_df = unshrunk_df
             shrinkage["lfc_shrinkage_note"] = f"Attempted LFC shrinkage with '{coeff}' but failed: {exc}"
     res = _require_gene_column(
         stats.results_df.reset_index(), identifier_name=counts.index.name
@@ -389,6 +417,24 @@ def _resolve_shrinkage_coeff(dds: object, factor: str, numerator: str) -> str:
     columns = [str(col) for col in getattr(lfc_table, "columns", [])]
     preferred = f"{factor}[T.{numerator}]"
     return preferred if preferred in columns else ""
+
+
+def _shrinkage_is_consistent_with_mle(
+    mle_lfc: np.ndarray,
+    shrunk_lfc: np.ndarray,
+    *,
+    sign_tol: float = 0.05,
+) -> bool:
+    """Return False if shrinkage produced non-finite LFCs or flipped a non-trivial MLE sign."""
+    finite_mle = np.isfinite(mle_lfc)
+    if not np.all(np.isfinite(shrunk_lfc[finite_mle])):
+        return False
+    sign_flip = (
+        finite_mle
+        & (mle_lfc * shrunk_lfc < 0)
+        & (np.maximum(np.abs(mle_lfc), np.abs(shrunk_lfc)) > sign_tol)
+    )
+    return not bool(np.any(sign_flip))
 
 
 def _coefficient_matches_contrast(stats: object, dds: object, coeff: str) -> bool:
